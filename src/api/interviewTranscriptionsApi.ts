@@ -31,6 +31,10 @@ export type RestartInterviewTranscriptionDto = {
 	interview_transcription_id: string;
 };
 
+export type UpdateInterviewTranscriptionDto = {
+	content: string;
+};
+
 async function start(payload: StartInterviewTranscriptionDto) {
 	const { data } = await apiClient.post<InterviewTranscriptionResponseDto>("/interview-transcriptions", payload);
 	return data;
@@ -63,10 +67,19 @@ async function restart(payload: RestartInterviewTranscriptionDto) {
 	return data;
 }
 
+async function update(id: string, payload: UpdateInterviewTranscriptionDto) {
+	const { data } = await apiClient.put<InterviewTranscriptionResponseDto>(
+		`/interview-transcriptions/${encodeURIComponent(id)}`,
+		payload,
+	);
+	return data;
+}
+
 export const InterviewTranscriptionsApi = {
 	start,
 	list,
 	getById,
 	getByVideoId,
 	restart,
+	update,
 };

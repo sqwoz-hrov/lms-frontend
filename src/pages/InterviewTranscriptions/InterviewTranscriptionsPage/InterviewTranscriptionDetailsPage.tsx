@@ -15,12 +15,14 @@ import { UsageLimitReachedBanner } from "@/components/interview-transcriptions/U
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { VideoPlayer, type VideoPlayerHandle } from "@/components/video/VideoPlayer";
 import { QUOTES, estimateDisplayDurationMs } from "./lib";
 import { useInterviewTranscriptionLimitReached } from "@/hooks/useInterviewTranscriptionLimitReached";
+import { usePermissions } from "@/hooks/usePermissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowLeft, ArrowUpToLine, CircleHelp, Clipboard, Loader2, Pin, PinOff, Play } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUpToLine, CircleHelp, Clipboard, Loader2, Pencil, Pin, PinOff, Play, Save, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -156,6 +158,30 @@ export function parseSrt(raw: string): TranscriptLine[] {
 	}
 
 	return lines;
+}
+
+/**
+ * Formats seconds into an SRT timestamp like "00:01:23,456".
+ */
+function formatSrtTime(seconds: number): string {
+	const totalMs = Math.max(0, Math.round(seconds * 1000));
+	const h = Math.floor(totalMs / 3_600_000);
+	const m = Math.floor((totalMs % 3_600_000) / 60_000);
+	const sec = Math.floor((totalMs % 60_000) / 1000);
+	const ms = totalMs % 1000;
+	const pad = (value: number, length = 2) => String(value).padStart(length, "0");
+	return `${pad(h)}:${pad(m)}:${pad(sec)},${pad(ms, 3)}`;
+}
+
+/**
+ * Serializes transcript lines back into SRT text.
+ */
+export function serializeSrt(lines: TranscriptLine[]): string {
+	return (
+		lines
+			.map(line => `${line.id}\n${formatSrtTime(line.start)} --> ${formatSrtTime(line.end)}\n${line.speaker}: ${line.text}`)
+			.join("\n\n") + "\n"
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +383,7 @@ export default function InterviewTranscriptionDetailsPage() {
 	const queryClient = useQueryClient();
 	const videoPlayerRef = useRef<VideoPlayerHandle>(null);
 	const { isLimitReached, whichExceeded } = useInterviewTranscriptionLimitReached();
+	const { canEditTranscription: canEditTranscriptionForUser } = usePermissions();
 
 	// Lifted state for VideoPlayerContainer
 	const [playerMode, setPlayerMode] = useState<PlayerMode>("sticky");
@@ -603,13 +630,71 @@ export default function InterviewTranscriptionDetailsPage() {
 	const [fullText, setFullText] = useState<string | null>(null);
 	const [textError, setTextError] = useState<string | null>(null);
 	const [textLoading, setTextLoading] = useState(false);
+	const [isEditingTranscript, setIsEditingTranscript] = useState(false);
+	const [draftLines, setDraftLines] = useState<TranscriptLine[] | null>(null);
 	const showTranscriptViewSwitch = Boolean(fullText || transcriptionReport);
+
+	const updateTranscriptionMutation = useMutation({
+		mutationFn: async (content: string) => {
+			if (!transcriptionId) throw new Error("Не указан идентификатор расшифровки");
+			return InterviewTranscriptionsApi.update(transcriptionId, { content });
+		},
+		onSuccess: (data, content) => {
+			setFullText(content);
+			setDraftLines(null);
+			setIsEditingTranscript(false);
+			queryClient.setQueryData(["interview-transcriptions", transcriptionId], data);
+			queryClient.setQueriesData<InterviewTranscriptionResponseDto[]>(
+				{ queryKey: ["interview-transcriptions"] },
+				prev => {
+					if (!Array.isArray(prev)) return prev;
+					return prev.map(item => (item.id === data.id ? data : item));
+				},
+			);
+			toast.success("Транскрибация сохранена");
+		},
+		onError: error => {
+			toast.error("Не удалось сохранить транскрибацию", {
+				description: error instanceof Error ? error.message : "Попробуйте ещё раз.",
+			});
+		},
+	});
 
 	/** Parsed SRT lines – derived from fullText, kept in memory for report mapping */
 	const transcriptLines = useMemo<TranscriptLine[]>(() => {
 		if (!fullText) return [];
 		return parseSrt(fullText);
 	}, [fullText]);
+
+	const canEditTranscription =
+		canEditTranscriptionForUser(transcription) &&
+		transcription?.status === "done" &&
+		!isRetrySessionActive &&
+		transcriptLines.length > 0;
+
+	const startEditingTranscript = useCallback(() => {
+		setDraftLines(transcriptLines.map(line => ({ ...line })));
+		setTranscriptViewMode("detailed");
+		setIsEditingTranscript(true);
+	}, [transcriptLines]);
+
+	const cancelEditingTranscript = useCallback(() => {
+		setDraftLines(null);
+		setIsEditingTranscript(false);
+	}, []);
+
+	const handleDraftLineTextChange = useCallback((lineId: number, text: string) => {
+		setDraftLines(prev => (prev ? prev.map(line => (line.id === lineId ? { ...line, text } : line)) : prev));
+	}, []);
+
+	const handleSaveTranscript = useCallback(() => {
+		if (!draftLines) return;
+		if (draftLines.some(line => !line.text.trim())) {
+			toast.error("Текст реплики не может быть пустым");
+			return;
+		}
+		updateTranscriptionMutation.mutate(serializeSrt(draftLines));
+	}, [draftLines, updateTranscriptionMutation]);
 
 	/** In-memory map from line id → TranscriptLine (for future report mapping) */
 	const transcriptLineMap = useMemo<Map<number, TranscriptLine>>(() => {
@@ -825,8 +910,38 @@ export default function InterviewTranscriptionDetailsPage() {
 										</a>
 									</Button>
 								)}
+								{canEditTranscription && !isEditingTranscript && (
+									<Button variant="outline" size="sm" onClick={startEditingTranscript}>
+										<Pencil className="mr-2 size-3.5" />
+										Редактировать
+									</Button>
+								)}
 							</div>
-							{showTranscriptViewSwitch && (
+							{isEditingTranscript ? (
+								<div className="flex items-center gap-2">
+									<Button
+										variant="outline"
+										size="sm"
+										onClick={cancelEditingTranscript}
+										disabled={updateTranscriptionMutation.isPending}
+									>
+										<X className="mr-2 size-3.5" />
+										Отмена
+									</Button>
+									<Button
+										size="sm"
+										onClick={handleSaveTranscript}
+										disabled={updateTranscriptionMutation.isPending || !draftLines}
+									>
+										{updateTranscriptionMutation.isPending ? (
+											<Loader2 className="mr-2 size-4 animate-spin" />
+										) : (
+											<Save className="mr-2 size-3.5" />
+										)}
+										Сохранить
+									</Button>
+								</div>
+							) : showTranscriptViewSwitch && (
 								<div className="inline-flex items-center rounded-lg border bg-muted/50 p-0.5 text-xs">
 									<button
 										type="button"
@@ -892,11 +1007,13 @@ export default function InterviewTranscriptionDetailsPage() {
 									{/* Pre-render both, toggle visibility */}
 									<div className={transcriptViewMode === "detailed" ? "" : "hidden"}>
 										<TranscriptView
-											lines={transcriptLines}
+											lines={draftLines ?? transcriptLines}
 											hintsByLineId={reportHintsByLineId}
 											onSeek={secs => videoPlayerRef.current?.seekTo(secs)}
 											candidateNameInTranscription={transcriptionReport?.candidate_name_in_transcription}
 											candidateName={transcriptionReport?.candidate_name}
+											editing={isEditingTranscript}
+											onLineTextChange={handleDraftLineTextChange}
 										/>
 									</div>
 									<div className={transcriptViewMode === "summary" ? "" : "hidden"}>
@@ -1134,6 +1251,8 @@ function TranscriptView({
 	onSeek,
 	candidateNameInTranscription,
 	candidateName,
+	editing = false,
+	onLineTextChange,
 }: {
 	lines: TranscriptLine[];
 	hintsByLineId?: Map<number, LLMReportHint[]>;
@@ -1143,6 +1262,8 @@ function TranscriptView({
 	candidateNameInTranscription?: string | null;
 	/** The human-readable name to display instead (e.g. "Иван Иванов"). Falls back to "Собеседуемый". */
 	candidateName?: string | null;
+	editing?: boolean;
+	onLineTextChange?: (lineId: number, text: string) => void;
 }) {
 	const [drawerLine, setDrawerLine] = useState<TranscriptLine | null>(null);
 
@@ -1202,6 +1323,41 @@ function TranscriptView({
 					const hasHints = hints.length > 0;
 					const displaySpeaker = line.speaker ? resolveSpeakerLabel(line.speaker) : null;
 					const colorKey = line.speaker;
+
+					if (editing) {
+						return (
+							<div
+								key={line.id}
+								data-line-id={line.id}
+								className={[
+									"w-full px-4 py-2.5",
+									hasError ? "bg-destructive/5" : "",
+								]
+									.filter(Boolean)
+									.join(" ")}
+							>
+								<div className="flex items-start gap-4">
+									<span className="shrink-0 w-10 pt-2 text-right text-[10px] font-mono text-muted-foreground">
+										{formatTimecode(line.start)}
+									</span>
+									<span className="shrink-0 w-4" />
+									<span className="flex flex-1 items-start gap-2 min-w-0">
+										<span
+											className={`shrink-0 w-28 pt-2 text-xs font-semibold uppercase tracking-wide truncate ${displaySpeaker ? speakerColor(colorKey) : ""}`}
+										>
+											{displaySpeaker ?? ""}
+										</span>
+										<Textarea
+											value={line.text}
+											onChange={e => onLineTextChange?.(line.id, e.target.value)}
+											className="min-h-9 flex-1 text-sm leading-relaxed"
+											aria-label={`Текст реплики ${line.id}`}
+										/>
+									</span>
+								</div>
+							</div>
+						);
+					}
 
 					return (
 						<button
