@@ -26,10 +26,7 @@ export function useResumableVideoUpload(options: Options = {}) {
 	});
 
 	const abortRef = useRef<AbortController | null>(null);
-	const resumeStateRef = useRef<{ sessionId?: string; uploadOffset: number }>({
-		sessionId: undefined,
-		uploadOffset: 0,
-	});
+	const resumeStateRef = useRef<{ file?: File; sessionId: string; uploadOffset: number } | null>(null);
 
 	const updateProgress = useCallback(
 		(sent: number, total: number) => {
@@ -84,7 +81,7 @@ export function useResumableVideoUpload(options: Options = {}) {
 
 				setVideo(result);
 				setStatus("completed");
-				resumeStateRef.current = { sessionId: undefined, uploadOffset: 0 };
+				resumeStateRef.current = null;
 				return result;
 			} catch (err: any) {
 				if (ctrl.signal.aborted) {
@@ -110,37 +107,34 @@ export function useResumableVideoUpload(options: Options = {}) {
 			const ctrl = new AbortController();
 			abortRef.current = ctrl;
 
+			if (resumeStateRef.current?.file && resumeStateRef.current.file !== file) {
+				resumeStateRef.current = null;
+			}
+
 			try {
 				const result = await VideosApi.uploadVideoResumable(file, {
 					chunkSize: options.chunkSize,
 					signal: ctrl.signal,
-					// if we already have a resume point (after a pause or reload)
-					resume: resumeStateRef.current.sessionId
-						? { sessionId: resumeStateRef.current.sessionId, uploadOffset: resumeStateRef.current.uploadOffset }
-						: undefined,
+					// Retry from the last acknowledged chunk of this file.
+					resume: resumeStateRef.current ?? undefined,
 					onTotalProgress: ({ sentBytes, totalBytes }) => {
-						updateProgress(sentBytes, totalBytes);
-						if (sentBytes > resumeStateRef.current.uploadOffset) {
-							resumeStateRef.current.uploadOffset = sentBytes;
-						}
+						if (!ctrl.signal.aborted) updateProgress(sentBytes, totalBytes);
 					},
 					onPartial: ({ sessionId, uploadOffset }) => {
 						// capture server-issued session id and authoritative offset on 204s
-						resumeStateRef.current.sessionId = sessionId;
-						if (uploadOffset > resumeStateRef.current.uploadOffset) {
-							resumeStateRef.current.uploadOffset = uploadOffset;
-						}
+						if (!ctrl.signal.aborted) resumeStateRef.current = { file, sessionId, uploadOffset };
 					},
 				});
 
+				ctrl.signal.throwIfAborted();
 				setVideo(result);
 				setStatus("completed");
 				// clear resume state on success
-				resumeStateRef.current = { sessionId: undefined, uploadOffset: 0 };
+				resumeStateRef.current = null;
 				return result; // ← IMPORTANT: return the video
 			} catch (err: any) {
 				if (ctrl.signal.aborted) {
-					setStatus("canceled");
+					setStatus(current => (abortRef.current === ctrl && current === "uploading" ? "canceled" : current));
 					throw new Error("Upload canceled");
 				}
 				setStatus("error");
@@ -169,6 +163,7 @@ export function useResumableVideoUpload(options: Options = {}) {
 
 	const cancel = useCallback(() => {
 		abortRef.current?.abort();
+		resumeStateRef.current = null;
 		setStatus("canceled");
 	}, []);
 

@@ -154,9 +154,7 @@ export async function uploadVideoResumable(file: File, opts: UploadVideoOptions 
 			signal: opts.signal,
 			onChunkProgress: e => {
 				// Axios считает внутри-чанковый прогресс; прибавляем базовый offset
-				const loaded = (e.loaded ?? 0) + start;
-				if (loaded > nextOffset) nextOffset = loaded;
-				reportProgress(nextOffset);
+				reportProgress(start + Math.min(e.loaded, end - start + 1));
 				opts.onChunkProgress?.(e);
 			},
 		});
