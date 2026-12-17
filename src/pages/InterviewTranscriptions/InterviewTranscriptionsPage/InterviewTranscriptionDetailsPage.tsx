@@ -165,30 +165,6 @@ export function parseSrt(raw: string): TranscriptLine[] {
 	return lines;
 }
 
-/**
- * Formats seconds into an SRT timestamp like "00:01:23,456".
- */
-function formatSrtTime(seconds: number): string {
-	const totalMs = Math.max(0, Math.round(seconds * 1000));
-	const h = Math.floor(totalMs / 3_600_000);
-	const m = Math.floor((totalMs % 3_600_000) / 60_000);
-	const sec = Math.floor((totalMs % 60_000) / 1000);
-	const ms = totalMs % 1000;
-	const pad = (value: number, length = 2) => String(value).padStart(length, "0");
-	return `${pad(h)}:${pad(m)}:${pad(sec)},${pad(ms, 3)}`;
-}
-
-/**
- * Serializes transcript lines back into SRT text.
- */
-export function serializeSrt(lines: TranscriptLine[]): string {
-	return (
-		lines
-			.map(line => `${line.id}\n${formatSrtTime(line.start)} --> ${formatSrtTime(line.end)}\n${line.speaker}: ${line.text}`)
-			.join("\n\n") + "\n"
-	);
-}
-
 // ---------------------------------------------------------------------------
 // VideoPlayerContainer – wraps the player with floating / sticky behaviour
 // ---------------------------------------------------------------------------
@@ -969,38 +945,8 @@ export default function InterviewTranscriptionDetailsPage() {
 										</a>
 									</Button>
 								)}
-								{canEditTranscription && !isEditingTranscript && (
-									<Button variant="outline" size="sm" onClick={startEditingTranscript}>
-										<Pencil className="mr-2 size-3.5" />
-										Редактировать
-									</Button>
-								)}
 							</div>
-							{isEditingTranscript ? (
-								<div className="flex items-center gap-2">
-									<Button
-										variant="outline"
-										size="sm"
-										onClick={cancelEditingTranscript}
-										disabled={updateTranscriptionMutation.isPending}
-									>
-										<X className="mr-2 size-3.5" />
-										Отмена
-									</Button>
-									<Button
-										size="sm"
-										onClick={handleSaveTranscript}
-										disabled={updateTranscriptionMutation.isPending || !draftLines}
-									>
-										{updateTranscriptionMutation.isPending ? (
-											<Loader2 className="mr-2 size-4 animate-spin" />
-										) : (
-											<Save className="mr-2 size-3.5" />
-										)}
-										Сохранить
-									</Button>
-								</div>
-							) : showTranscriptViewSwitch && (
+							{showTranscriptViewSwitch && (
 								<div className="inline-flex items-center rounded-lg border bg-muted/50 p-0.5 text-xs">
 									<button
 										type="button"
@@ -1066,7 +1012,7 @@ export default function InterviewTranscriptionDetailsPage() {
 									{/* Pre-render both, toggle visibility */}
 									<div className={transcriptViewMode === "detailed" ? "" : "hidden"}>
 										<TranscriptView
-											lines={draftLines ?? transcriptLines}
+											lines={transcriptLines}
 											hintsByLineId={reportHintsByLineId}
 											onSeek={secs => videoPlayerRef.current?.seekTo(secs)}
 											candidateNameInTranscription={transcriptionReport?.candidate_name_in_transcription}
