@@ -78,6 +78,10 @@ async function update(id: string, payload: UpdateInterviewTranscriptionDto) {
 	return data;
 }
 
+async function rename(id: string, name: string) {
+	await apiClient.patch(`/interview-transcriptions/${encodeURIComponent(id)}/name`, { name });
+}
+
 export const InterviewTranscriptionsApi = {
 	start,
 	list,
@@ -85,4 +89,5 @@ export const InterviewTranscriptionsApi = {
 	getByVideoId,
 	restart,
 	update,
+	rename,
 };

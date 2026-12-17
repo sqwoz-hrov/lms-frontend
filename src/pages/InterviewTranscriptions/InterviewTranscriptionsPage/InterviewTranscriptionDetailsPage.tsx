@@ -648,7 +648,7 @@ export default function InterviewTranscriptionDetailsPage() {
 			toast.success("Транскрибация сохранена");
 		},
 		onError: error => {
-			const message = isAxiosError<{ message?: string }>(error) ? error.response?.data?.message : undefined;
+			const message = isAxiosError<{ description?: string }>(error) ? error.response?.data?.description : undefined;
 			toast.error("Не удалось сохранить транскрибацию", {
 				description: message ?? "Попробуйте ещё раз.",
 			});
