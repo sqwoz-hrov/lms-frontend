@@ -38,6 +38,15 @@ export function canCRUDFeedback(user: UserResponse | null | undefined): boolean 
 	return !!user && isAdmin(user);
 }
 
+export function canEditTranscription(
+	user: UserResponse | null | undefined,
+	transcription?: { video?: { user_id?: string | null } | null } | null,
+): boolean {
+	// Редактировать транскрибацию может только админ и только свою
+	if (!user || !isAdmin(user) || !transcription?.video?.user_id) return false;
+	return transcription.video.user_id === user.id;
+}
+
 export type PermissionBundle = {
 	isAdmin: boolean;
 	isOwner: (conn?: BaseHrConnectionDto | null) => boolean;
@@ -46,4 +55,5 @@ export type PermissionBundle = {
 	canCRUDInterview: (parentConn: BaseHrConnectionDto) => boolean;
 	canSeeFeedback: () => boolean;
 	canCRUDFeedback: () => boolean;
+	canEditTranscription: (transcription?: { video?: { user_id?: string | null } | null } | null) => boolean;
 };

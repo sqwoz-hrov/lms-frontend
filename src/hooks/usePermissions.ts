@@ -6,6 +6,7 @@ import {
 	canCRUDFeedback as _canCRUDFeedback,
 	canCRUDHrConnection as _canCRUDHrConnection,
 	canCRUDInterview as _canCRUDInterview,
+	canEditTranscription as _canEditTranscription,
 	canSeeFeedback as _canSeeFeedback,
 	canSeeHrConnection as _canSeeHrConnection,
 	isAdmin as _isAdmin,
@@ -27,5 +28,6 @@ export function usePermissions(): PermissionBundle & { me: UserResponse | undefi
 		canCRUDInterview: (parentConn: BaseHrConnectionDto) => _canCRUDInterview(me, parentConn),
 		canSeeFeedback: () => _canSeeFeedback(me),
 		canCRUDFeedback: () => _canCRUDFeedback(me),
+		canEditTranscription: transcription => _canEditTranscription(me, transcription),
 	};
 }

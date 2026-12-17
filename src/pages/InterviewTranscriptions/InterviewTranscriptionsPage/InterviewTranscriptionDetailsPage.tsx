@@ -2,6 +2,7 @@ import {
 	InterviewTranscriptionsApi,
 	type InterviewTranscriptionResponseDto,
 	type InterviewTranscriptionStatus,
+	type UpdateInterviewTranscriptionDto,
 } from "@/api/interviewTranscriptionsApi";
 import { interviewTranscriptionsReportApi, type LLMReportHint } from "@/api/interviewTranscriptionsReportApi";
 import { VideosApi } from "@/api/videosApi";
@@ -14,16 +15,22 @@ import { TranscriptionStatusBadge } from "@/components/interview-transcriptions/
 import { UsageLimitReachedBanner } from "@/components/interview-transcriptions/UsageLimitReachedBanner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { VideoPlayer, type VideoPlayerHandle } from "@/components/video/VideoPlayer";
 import { QUOTES, estimateDisplayDurationMs } from "./lib";
 import { useInterviewTranscriptionLimitReached } from "@/hooks/useInterviewTranscriptionLimitReached";
+import { usePermissions } from "@/hooks/usePermissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowLeft, ArrowUpToLine, CircleHelp, Clipboard, Loader2, Pin, PinOff, Play } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUpToLine, CircleHelp, Clipboard, Loader2, Pencil, Pin, PinOff, Play, Save, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
+import { isAxiosError } from "axios";
 import { QuotesPanel } from "./components/AfterUpload/QuotesPanel";
 import { formatDateTime } from "../utils";
 
@@ -132,21 +139,21 @@ export function parseSrt(raw: string): TranscriptLine[] {
 		if (parts.length < 3) continue;
 
 		const idStr = (parts[0] ?? "").trim();
-		const id = parseInt(idStr, 10);
-		if (!Number.isFinite(id)) continue;
+		const id = Number(idStr);
+		if (!/^\d+$/.test(idStr) || !Number.isSafeInteger(id) || id < 1) continue;
 
 		const timeLine = (parts[1] ?? "").trim();
 		const arrowIdx = timeLine.indexOf("-->");
 		if (arrowIdx === -1) continue;
 
 		const start = parseSrtTime(timeLine.slice(0, arrowIdx).trim());
-		const end = parseSrtTime(timeLine.slice(arrowIdx + 3).trim());
+		const end = parseSrtTime(timeLine.slice(arrowIdx + 3).trim().split(/\s+/)[0]);
 
-		// Everything after the timecode line is text (join multi-line blocks)
-		const rawText = parts.slice(2).join(" ").trim();
+		// Everything after the timecode line is text (including cue line breaks)
+		const rawText = parts.slice(2).join("\n").trim();
 
 		// Try to extract "SPEAKER_XX:" prefix; fall back to last seen speaker
-		const speakerMatch = /^([A-Z][A-Z0-9_]*):\s*(.+)$/s.exec(rawText);
+		const speakerMatch = /^(SPEAKER_\d+):[\t ]*(.*)$/s.exec(rawText);
 		const speaker = speakerMatch ? (speakerMatch[1] ?? lastSpeaker) : lastSpeaker;
 		const text = speakerMatch ? (speakerMatch[2] ?? rawText).trim() : rawText;
 
@@ -357,6 +364,7 @@ export default function InterviewTranscriptionDetailsPage() {
 	const queryClient = useQueryClient();
 	const videoPlayerRef = useRef<VideoPlayerHandle>(null);
 	const { isLimitReached, whichExceeded } = useInterviewTranscriptionLimitReached();
+	const { canEditTranscription: canEditTranscriptionForUser } = usePermissions();
 
 	// Lifted state for VideoPlayerContainer
 	const [playerMode, setPlayerMode] = useState<PlayerMode>("sticky");
@@ -412,6 +420,22 @@ export default function InterviewTranscriptionDetailsPage() {
 	});
 
 	const transcription = transcriptionQuery.data;
+	const [nameDraft, setNameDraft] = useState<{ id: string; name: string } | null>(null);
+	const activeNameDraft = nameDraft?.id === transcriptionId ? nameDraft : null;
+	const canRename = canEditTranscriptionForUser(transcription);
+
+	const renameTranscriptionMutation = useMutation({
+		mutationFn: ({ id, name }: { id: string; name: string }) => InterviewTranscriptionsApi.rename(id, name),
+		onSuccess: (_, { id, name }) => {
+			setNameDraft(prev => (prev?.id === id ? null : prev));
+			queryClient.setQueryData<InterviewTranscriptionResponseDto>(["interview-transcriptions", id], prev =>
+				prev ? { ...prev, name: name || null } : prev,
+			);
+			void queryClient.invalidateQueries({ queryKey: ["interview-transcriptions"] });
+			toast.success("Название сохранено");
+		},
+		onError: () => toast.error("Не удалось сохранить название"),
+	});
 	const transcriptionReport = transcriptionReportQuery.data;
 
 	// Fetch full video details (includes presigned video_url) once we know the video id
@@ -603,13 +627,57 @@ export default function InterviewTranscriptionDetailsPage() {
 	const [fullText, setFullText] = useState<string | null>(null);
 	const [textError, setTextError] = useState<string | null>(null);
 	const [textLoading, setTextLoading] = useState(false);
+	const [textRevision, setTextRevision] = useState(0);
+	const [lineDraft, setLineDraft] = useState<{ transcriptionId: string; lineId: number; text: string } | null>(null);
 	const showTranscriptViewSwitch = Boolean(fullText || transcriptionReport);
+
+	const updateTranscriptionMutation = useMutation({
+		mutationFn: ({ id, payload }: { id: string; payload: UpdateInterviewTranscriptionDto }) =>
+			InterviewTranscriptionsApi.update(id, payload),
+		onSuccess: data => {
+			setLineDraft(prev => (prev?.transcriptionId === data.id ? null : prev));
+			setTextRevision(prev => prev + 1);
+			queryClient.setQueryData(["interview-transcriptions", data.id], data);
+			queryClient.setQueriesData<InterviewTranscriptionResponseDto[]>(
+				{ queryKey: ["interview-transcriptions"] },
+				prev => {
+					if (!Array.isArray(prev)) return prev;
+					return prev.map(item => (item.id === data.id ? data : item));
+				},
+			);
+			toast.success("Транскрибация сохранена");
+		},
+		onError: error => {
+			const message = isAxiosError<{ description?: string }>(error) ? error.response?.data?.description : undefined;
+			toast.error("Не удалось сохранить транскрибацию", {
+				description: message ?? "Попробуйте ещё раз.",
+			});
+		},
+	});
 
 	/** Parsed SRT lines – derived from fullText, kept in memory for report mapping */
 	const transcriptLines = useMemo<TranscriptLine[]>(() => {
 		if (!fullText) return [];
 		return parseSrt(fullText);
 	}, [fullText]);
+
+	const canEditTranscription =
+		canEditTranscriptionForUser(transcription) &&
+		transcription?.status === "done" &&
+		!isRetrySessionActive &&
+		transcriptLines.length > 0;
+
+	const activeLineDraft = canEditTranscription && lineDraft?.transcriptionId === transcriptionId ? lineDraft : null;
+
+	const handleSaveLine = () => {
+		if (!activeLineDraft || updateTranscriptionMutation.isPending) return;
+		const content = activeLineDraft.text.trim();
+		if (!content || /\n[^\S\r\n]*\n/.test(content)) {
+			toast.error("Текст реплики не может быть пустым или содержать пустые строки");
+			return;
+		}
+		updateTranscriptionMutation.mutate({ id: transcriptionId, payload: { line_id: activeLineDraft.lineId, content } });
+	};
 
 	/** In-memory map from line id → TranscriptLine (for future report mapping) */
 	const transcriptLineMap = useMemo<Map<number, TranscriptLine>>(() => {
@@ -664,7 +732,7 @@ export default function InterviewTranscriptionDetailsPage() {
 		setTextLoading(true);
 		setTextError(null);
 
-		fetch(transcription.transcription_url)
+		fetch(transcription.transcription_url, { cache: "no-store" })
 			.then(res => {
 				if (!res.ok) {
 					throw new Error("Не удалось загрузить файл расшифровки");
@@ -690,7 +758,7 @@ export default function InterviewTranscriptionDetailsPage() {
 		return () => {
 			disposed = true;
 		};
-	}, [transcription?.status, transcription?.transcription_url]);
+	}, [transcription?.status, transcription?.transcription_url, textRevision]);
 
 	return (
 		<div className="mx-auto w-full max-w-4xl space-y-4 p-4">
@@ -731,7 +799,59 @@ export default function InterviewTranscriptionDetailsPage() {
 				<>
 					<Card>
 						<CardHeader className="space-y-3 pb-3">
-							<CardTitle className="text-xl">{"Транскрибация интервью " + (videoDetails?.filename ?? "")}</CardTitle>
+							<div className="flex items-center gap-3">
+								<CardTitle className="min-w-0 break-words text-xl">
+									{transcription.name ?? transcription.video?.filename ?? videoDetails?.filename ?? "Транскрибация интервью"}
+								</CardTitle>
+								{canRename && (
+									<Dialog
+										open={Boolean(activeNameDraft)}
+										onOpenChange={open => {
+											if (open) setNameDraft({ id: transcriptionId, name: transcription.name ?? "" });
+											else if (!renameTranscriptionMutation.isPending) setNameDraft(null);
+										}}
+									>
+										<DialogTrigger asChild>
+											<Button type="button" variant="outline" size="sm" className="shrink-0">
+												Переименовать
+											</Button>
+										</DialogTrigger>
+										<DialogContent>
+											<form
+												className="space-y-4"
+												onSubmit={event => {
+													event.preventDefault();
+													if (activeNameDraft && !renameTranscriptionMutation.isPending) {
+														renameTranscriptionMutation.mutate({ ...activeNameDraft, name: activeNameDraft.name.trim() });
+													}
+												}}
+											>
+												<DialogHeader>
+													<DialogTitle>Переименовать транскрибацию</DialogTitle>
+													<DialogDescription>Оставьте поле пустым, чтобы использовать имя видео.</DialogDescription>
+												</DialogHeader>
+												<div className="grid gap-2">
+													<Label htmlFor="transcription-rename">Название транскрибации</Label>
+													<Input
+														id="transcription-rename"
+														value={activeNameDraft?.name ?? ""}
+														placeholder={transcription.video?.filename}
+														maxLength={200}
+														disabled={renameTranscriptionMutation.isPending}
+														onChange={event => setNameDraft({ id: transcriptionId, name: event.target.value })}
+													/>
+												</div>
+												<DialogFooter>
+													<Button type="submit" disabled={renameTranscriptionMutation.isPending}>
+														{renameTranscriptionMutation.isPending && <Loader2 className="size-4 animate-spin" />}
+														Сохранить
+													</Button>
+												</DialogFooter>
+											</form>
+										</DialogContent>
+									</Dialog>
+								)}
+							</div>
 							<div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
 								<span>
 									Старт расшифровки: <span className="text-foreground">{formatDateTime(transcription.created_at)}</span>
@@ -897,6 +1017,14 @@ export default function InterviewTranscriptionDetailsPage() {
 											onSeek={secs => videoPlayerRef.current?.seekTo(secs)}
 											candidateNameInTranscription={transcriptionReport?.candidate_name_in_transcription}
 											candidateName={transcriptionReport?.candidate_name}
+											onEditLine={canEditTranscription ? line => setLineDraft({ transcriptionId, lineId: line.id, text: line.text }) : undefined}
+											lineEditor={activeLineDraft && {
+												...activeLineDraft,
+												isSaving: updateTranscriptionMutation.isPending,
+												onChange: text => setLineDraft({ ...activeLineDraft, text }),
+												onCancel: () => setLineDraft(null),
+												onSave: handleSaveLine,
+											}}
 										/>
 									</div>
 									<div className={transcriptViewMode === "summary" ? "" : "hidden"}>
@@ -1134,6 +1262,8 @@ function TranscriptView({
 	onSeek,
 	candidateNameInTranscription,
 	candidateName,
+	onEditLine,
+	lineEditor,
 }: {
 	lines: TranscriptLine[];
 	hintsByLineId?: Map<number, LLMReportHint[]>;
@@ -1143,6 +1273,15 @@ function TranscriptView({
 	candidateNameInTranscription?: string | null;
 	/** The human-readable name to display instead (e.g. "Иван Иванов"). Falls back to "Собеседуемый". */
 	candidateName?: string | null;
+	onEditLine?: (line: TranscriptLine) => void;
+	lineEditor?: {
+		lineId: number;
+		text: string;
+		isSaving: boolean;
+		onChange: (text: string) => void;
+		onCancel: () => void;
+		onSave: () => void;
+	} | null;
 }) {
 	const [drawerLine, setDrawerLine] = useState<TranscriptLine | null>(null);
 
@@ -1203,76 +1342,139 @@ function TranscriptView({
 					const displaySpeaker = line.speaker ? resolveSpeakerLabel(line.speaker) : null;
 					const colorKey = line.speaker;
 
-					return (
-						<button
-							key={line.id}
-							data-line-id={line.id}
-							type="button"
-							onClick={() => {
-								if (hasHints) setDrawerLine(line);
-							}}
-							className={[
-								"group w-full text-left px-4 py-2.5 transition-colors",
-								hasHints
-									? "cursor-pointer hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
-									: "cursor-default",
-								hasError ? "bg-destructive/5 hover:bg-destructive/10" : "",
-							]
-								.filter(Boolean)
-								.join(" ")}
-						>
-							<span className="flex items-center gap-4">
-								{/* Timecode badge – visible on hover, clicking seeks the video */}
-								<span
-									className="shrink-0 w-10 text-right"
-									onClick={e => {
-										e.stopPropagation();
-										onSeek?.(line.start);
-									}}
-								>
-									<span className="invisible group-hover:visible inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[10px] font-mono text-muted-foreground bg-muted hover:bg-accent hover:text-foreground transition-colors cursor-pointer select-none">
-										<Play className="size-2.5 fill-current" />
+					if (lineEditor?.lineId === line.id) {
+						return (
+							<div
+								key={line.id}
+								data-line-id={line.id}
+								className={[
+									"w-full px-4 py-2.5",
+									hasError ? "bg-destructive/5" : "",
+								]
+									.filter(Boolean)
+									.join(" ")}
+							>
+								<div className="flex items-start gap-4">
+									<span className="shrink-0 w-10 pt-2 text-right text-[10px] font-mono text-muted-foreground">
 										{formatTimecode(line.start)}
 									</span>
-								</span>
+									<span className="shrink-0 w-4" />
+									<div className="flex flex-1 items-start gap-2 min-w-0">
+										<span
+											className={`shrink-0 w-28 pt-2 text-xs font-semibold uppercase tracking-wide truncate ${displaySpeaker ? speakerColor(colorKey) : ""}`}
+										>
+											{displaySpeaker ?? ""}
+										</span>
+										<div className="min-w-0 flex-1 space-y-2">
+											<Textarea
+												autoFocus
+												value={lineEditor.text}
+												onChange={e => lineEditor.onChange(e.target.value)}
+												disabled={lineEditor.isSaving}
+												className="min-h-9 text-sm leading-relaxed"
+												aria-label={`Текст реплики ${line.id}`}
+											/>
+											<div className="flex justify-end gap-2">
+												<Button type="button" variant="outline" size="sm" onClick={lineEditor.onCancel} disabled={lineEditor.isSaving}>
+													<X className="size-3.5" />
+													Отмена
+												</Button>
+												<Button type="button" size="sm" onClick={lineEditor.onSave} disabled={lineEditor.isSaving || !lineEditor.text.trim()}>
+													{lineEditor.isSaving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-3.5" />}
+													Сохранить
+												</Button>
+											</div>
+										</div>
+									</div>
+								</div>
+							</div>
+						);
+					}
 
-								<span className="shrink-0 w-5 flex items-center justify-center">
+					return (
+						<div key={line.id} data-line-id={line.id} className="flex items-center">
+							<button
+								type="button"
+								onClick={() => {
+									if (hasHints) setDrawerLine(line);
+								}}
+								className={[
+									"group min-w-0 flex-1 text-left px-4 py-2.5 transition-colors",
+									hasHints
+										? "cursor-pointer hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
+										: "cursor-default",
+									hasError ? "bg-destructive/5 hover:bg-destructive/10" : "",
+								]
+									.filter(Boolean)
+									.join(" ")}
+							>
+								<span className="flex items-center gap-4">
+									{/* Timecode badge – visible on hover, clicking seeks the video */}
 									<span
-										role="button"
-										tabIndex={0}
-										aria-label="Скопировать строку"
-										title="Скопировать строку"
-										className="invisible group-hover:visible inline-flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+										className="shrink-0 w-10 text-right"
 										onClick={e => {
 											e.stopPropagation();
-											void copyLine(line);
-										}}
-										onKeyDown={e => {
-											if (e.key !== "Enter" && e.key !== " ") return;
-											e.preventDefault();
-											e.stopPropagation();
-											void copyLine(line);
+											onSeek?.(line.start);
 										}}
 									>
-										<Clipboard className="size-3.5" />
+										<span className="invisible group-hover:visible inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[10px] font-mono text-muted-foreground bg-muted hover:bg-accent hover:text-foreground transition-colors cursor-pointer select-none">
+											<Play className="size-2.5 fill-current" />
+											{formatTimecode(line.start)}
+										</span>
+									</span>
+
+									<span className="shrink-0 w-5 flex items-center justify-center">
+										<span
+											role="button"
+											tabIndex={0}
+											aria-label="Скопировать строку"
+											title="Скопировать строку"
+											className="invisible group-hover:visible inline-flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+											onClick={e => {
+												e.stopPropagation();
+												void copyLine(line);
+											}}
+											onKeyDown={e => {
+												if (e.key !== "Enter" && e.key !== " ") return;
+												e.preventDefault();
+												e.stopPropagation();
+												void copyLine(line);
+											}}
+										>
+											<Clipboard className="size-3.5" />
+										</span>
+									</span>
+
+									{/* Fixed-width icon slot so all lines stay left-aligned */}
+									<span className="shrink-0 w-4 flex items-center justify-center">
+										{hasError ? ERROR_TYPE_MAP[errorHints[0].errorType] : null}
+									</span>
+
+									<span className="flex flex-1 items-center gap-2 min-w-0">
+										<span
+											className={`shrink-0 w-28 text-xs font-semibold uppercase tracking-wide truncate ${displaySpeaker ? speakerColor(colorKey) : ""}`}
+										>
+											{displaySpeaker ?? ""}
+										</span>
+										<span className="flex-1 whitespace-pre-line text-sm leading-relaxed">{line.text}</span>
 									</span>
 								</span>
-
-								{/* Fixed-width icon slot so all lines stay left-aligned */}
-								<span className="shrink-0 w-4 flex items-center justify-center">
-									{hasError ? ERROR_TYPE_MAP[errorHints[0].errorType] : null}
-								</span>
-
-								<span className="flex flex-1 items-center gap-2 min-w-0">
-									<span
-										className={`shrink-0 w-28 text-xs font-semibold uppercase tracking-wide truncate ${displaySpeaker ? speakerColor(colorKey) : ""}`}
-									>
-										{displaySpeaker ?? ""}
-									</span>
-									<span className="flex-1 text-sm leading-relaxed">{line.text}</span>
-								</span>
-							</span>
-						</button>
+							</button>
+							{onEditLine && (
+								<Button
+									type="button"
+									variant="ghost"
+									size="icon"
+									className="mr-2 size-8 shrink-0 text-muted-foreground"
+									aria-label={`Редактировать реплику ${line.id}`}
+									title="Редактировать реплику"
+									onClick={() => onEditLine(line)}
+									disabled={Boolean(lineEditor)}
+								>
+									<Pencil className="size-3.5" />
+								</Button>
+							)}
+						</div>
 					);
 				})}
 			</div>

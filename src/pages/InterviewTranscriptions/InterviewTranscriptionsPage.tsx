@@ -198,7 +198,7 @@ function VideoCell({ item, showOwner, usersById }: VideoCellProps) {
 
 	return (
 		<div className="space-y-1">
-			<div className="font-medium">{video?.filename ?? "Без названия"}</div>
+			<div className="font-medium">{item.name ?? video?.filename ?? "Без названия"}</div>
 			{metaParts.length > 0 && <div className="text-xs text-muted-foreground">{metaParts.join(" • ")}</div>}
 		</div>
 	);

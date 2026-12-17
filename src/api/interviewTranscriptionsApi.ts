@@ -3,6 +3,7 @@ import type { VideoResponseDto } from "./videosApi";
 
 export type StartInterviewTranscriptionDto = {
 	video_id: string;
+	name?: string;
 };
 
 export type InterviewTranscriptionStatus =
@@ -16,6 +17,7 @@ export type InterviewTranscriptionStatus =
 export type InterviewTranscriptionResponseDto = {
 	id: string;
 	video_id?: string;
+	name?: string | null;
 	status: InterviewTranscriptionStatus;
 	s3_transcription_key: string | null;
 	transcription_url?: string | null;
@@ -29,6 +31,11 @@ export type ListInterviewTranscriptionsParams = {
 
 export type RestartInterviewTranscriptionDto = {
 	interview_transcription_id: string;
+};
+
+export type UpdateInterviewTranscriptionDto = {
+	line_id: number;
+	content: string;
 };
 
 async function start(payload: StartInterviewTranscriptionDto) {
@@ -63,10 +70,24 @@ async function restart(payload: RestartInterviewTranscriptionDto) {
 	return data;
 }
 
+async function update(id: string, payload: UpdateInterviewTranscriptionDto) {
+	const { data } = await apiClient.put<InterviewTranscriptionResponseDto>(
+		`/interview-transcriptions/${encodeURIComponent(id)}`,
+		payload,
+	);
+	return data;
+}
+
+async function rename(id: string, name: string) {
+	await apiClient.patch(`/interview-transcriptions/${encodeURIComponent(id)}/name`, { name });
+}
+
 export const InterviewTranscriptionsApi = {
 	start,
 	list,
 	getById,
 	getByVideoId,
 	restart,
+	update,
+	rename,
 };
