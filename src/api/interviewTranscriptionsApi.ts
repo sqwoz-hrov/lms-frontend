@@ -34,6 +34,7 @@ export type RestartInterviewTranscriptionDto = {
 };
 
 export type UpdateInterviewTranscriptionDto = {
+	line_id: number;
 	content: string;
 };
 
