@@ -15,6 +15,9 @@ import { TranscriptionStatusBadge } from "@/components/interview-transcriptions/
 import { UsageLimitReachedBanner } from "@/components/interview-transcriptions/UsageLimitReachedBanner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -417,6 +420,22 @@ export default function InterviewTranscriptionDetailsPage() {
 	});
 
 	const transcription = transcriptionQuery.data;
+	const [nameDraft, setNameDraft] = useState<{ id: string; name: string } | null>(null);
+	const activeNameDraft = nameDraft?.id === transcriptionId ? nameDraft : null;
+	const canRename = canEditTranscriptionForUser(transcription);
+
+	const renameTranscriptionMutation = useMutation({
+		mutationFn: ({ id, name }: { id: string; name: string }) => InterviewTranscriptionsApi.rename(id, name),
+		onSuccess: (_, { id, name }) => {
+			setNameDraft(prev => (prev?.id === id ? null : prev));
+			queryClient.setQueryData<InterviewTranscriptionResponseDto>(["interview-transcriptions", id], prev =>
+				prev ? { ...prev, name: name || null } : prev,
+			);
+			void queryClient.invalidateQueries({ queryKey: ["interview-transcriptions"] });
+			toast.success("Название сохранено");
+		},
+		onError: () => toast.error("Не удалось сохранить название"),
+	});
 	const transcriptionReport = transcriptionReportQuery.data;
 
 	// Fetch full video details (includes presigned video_url) once we know the video id
@@ -629,7 +648,7 @@ export default function InterviewTranscriptionDetailsPage() {
 			toast.success("Транскрибация сохранена");
 		},
 		onError: error => {
-			const message = isAxiosError<{ message?: string }>(error) ? error.response?.data?.message : undefined;
+			const message = isAxiosError<{ description?: string }>(error) ? error.response?.data?.description : undefined;
 			toast.error("Не удалось сохранить транскрибацию", {
 				description: message ?? "Попробуйте ещё раз.",
 			});
@@ -780,7 +799,59 @@ export default function InterviewTranscriptionDetailsPage() {
 				<>
 					<Card>
 						<CardHeader className="space-y-3 pb-3">
-							<CardTitle className="text-xl">{"Транскрибация интервью " + (videoDetails?.filename ?? "")}</CardTitle>
+							<div className="flex items-center gap-3">
+								<CardTitle className="min-w-0 break-words text-xl">
+									{transcription.name ?? transcription.video?.filename ?? videoDetails?.filename ?? "Транскрибация интервью"}
+								</CardTitle>
+								{canRename && (
+									<Dialog
+										open={Boolean(activeNameDraft)}
+										onOpenChange={open => {
+											if (open) setNameDraft({ id: transcriptionId, name: transcription.name ?? "" });
+											else if (!renameTranscriptionMutation.isPending) setNameDraft(null);
+										}}
+									>
+										<DialogTrigger asChild>
+											<Button type="button" variant="outline" size="sm" className="shrink-0">
+												Переименовать
+											</Button>
+										</DialogTrigger>
+										<DialogContent>
+											<form
+												className="space-y-4"
+												onSubmit={event => {
+													event.preventDefault();
+													if (activeNameDraft && !renameTranscriptionMutation.isPending) {
+														renameTranscriptionMutation.mutate({ ...activeNameDraft, name: activeNameDraft.name.trim() });
+													}
+												}}
+											>
+												<DialogHeader>
+													<DialogTitle>Переименовать транскрибацию</DialogTitle>
+													<DialogDescription>Оставьте поле пустым, чтобы использовать имя видео.</DialogDescription>
+												</DialogHeader>
+												<div className="grid gap-2">
+													<Label htmlFor="transcription-rename">Название транскрибации</Label>
+													<Input
+														id="transcription-rename"
+														value={activeNameDraft?.name ?? ""}
+														placeholder={transcription.video?.filename}
+														maxLength={200}
+														disabled={renameTranscriptionMutation.isPending}
+														onChange={event => setNameDraft({ id: transcriptionId, name: event.target.value })}
+													/>
+												</div>
+												<DialogFooter>
+													<Button type="submit" disabled={renameTranscriptionMutation.isPending}>
+														{renameTranscriptionMutation.isPending && <Loader2 className="size-4 animate-spin" />}
+														Сохранить
+													</Button>
+												</DialogFooter>
+											</form>
+										</DialogContent>
+									</Dialog>
+								)}
+							</div>
 							<div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
 								<span>
 									Старт расшифровки: <span className="text-foreground">{formatDateTime(transcription.created_at)}</span>

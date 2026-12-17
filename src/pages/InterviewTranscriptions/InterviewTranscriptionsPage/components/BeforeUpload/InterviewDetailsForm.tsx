@@ -1,6 +1,7 @@
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
@@ -16,6 +17,9 @@ export const SPEAKER_OPTIONS: { value: string; label: string }[] = [
 ];
 
 export type InterviewDetailsFormProps = {
+	transcriptionName: string;
+	onTranscriptionNameChange: (value: string) => void;
+	videoFilename?: string | null;
 	speakerCount: string;
 	onSpeakerCountChange: (value: string) => void;
 	interviewType: InterviewType | undefined;
@@ -28,6 +32,9 @@ export type InterviewDetailsFormProps = {
 };
 
 export function InterviewDetailsForm({
+	transcriptionName,
+	onTranscriptionNameChange,
+	videoFilename,
 	speakerCount,
 	onSpeakerCountChange,
 	interviewType,
@@ -43,6 +50,17 @@ export function InterviewDetailsForm({
 				<CardTitle className="text-lg">Детали интервью</CardTitle>
 			</CardHeader>
 			<CardContent className="space-y-4">
+				<div className="grid gap-2">
+					<Label htmlFor="transcription-name">Название транскрибации (необязательно)</Label>
+					<Input
+						id="transcription-name"
+						value={transcriptionName}
+						onChange={event => onTranscriptionNameChange(event.target.value)}
+						placeholder={videoFilename ?? "Имя файла видео"}
+						maxLength={200}
+						disabled={isSubmitting || isAwaitingCompletion}
+					/>
+				</div>
 				<div className="grid gap-2">
 					<Label>Количество участников</Label>
 					<Select value={speakerCount} onValueChange={onSpeakerCountChange}>

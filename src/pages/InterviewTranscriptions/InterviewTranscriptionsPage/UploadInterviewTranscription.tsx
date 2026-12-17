@@ -1,4 +1,4 @@
-import { InterviewTranscriptionsApi } from "@/api/interviewTranscriptionsApi";
+import { InterviewTranscriptionsApi, type StartInterviewTranscriptionDto } from "@/api/interviewTranscriptionsApi";
 import { interviewTranscriptionsReportApi } from "@/api/interviewTranscriptionsReportApi";
 import { VideosApi, type GetByIdVideoResponseDto } from "@/api/videosApi";
 import { Button } from "@/components/ui/button";
@@ -29,6 +29,7 @@ export default function UploadInterviewTranscriptionPage() {
 	const { events: sseEvents } = useSse();
 	const { isLimitReached, whichExceeded } = useInterviewTranscriptionLimitReached();
 
+	const [transcriptionName, setTranscriptionName] = useState("");
 	const [speakerCount, setSpeakerCount] = useState<string>("lazy");
 	const [interviewType, setInterviewType] = useState<InterviewType | undefined>(undefined);
 	const [showQuotes, setShowQuotes] = useState(false);
@@ -74,7 +75,7 @@ export default function UploadInterviewTranscriptionPage() {
 	}, [videoId]);
 
 	const startTranscription = useMutation({
-		mutationFn: (videoId: string) => InterviewTranscriptionsApi.start({ video_id: videoId }),
+		mutationFn: (payload: StartInterviewTranscriptionDto) => InterviewTranscriptionsApi.start(payload),
 		onSuccess: data => {
 			setStartedTranscriptionId(data.id);
 			setStartedVideoId(prev => prev ?? data.video_id ?? null);
@@ -118,7 +119,10 @@ export default function UploadInterviewTranscriptionPage() {
 		setStartedVideoId(uploadedVideo.id);
 		setCompletedTranscriptionId(null);
 		try {
-			await startTranscription.mutateAsync(uploadedVideo.id);
+			await startTranscription.mutateAsync({
+				video_id: uploadedVideo.id,
+				name: transcriptionName.trim() || undefined,
+			});
 		} catch {
 			setShowQuotes(false);
 			setActiveQuoteIndex(0);
@@ -240,6 +244,9 @@ export default function UploadInterviewTranscriptionPage() {
 				</div>
 			) : (
 				<InterviewDetailsForm
+					transcriptionName={transcriptionName}
+					onTranscriptionNameChange={setTranscriptionName}
+					videoFilename={uploadedVideo?.filename}
 					speakerCount={speakerCount}
 					onSpeakerCountChange={setSpeakerCount}
 					interviewType={interviewType}
