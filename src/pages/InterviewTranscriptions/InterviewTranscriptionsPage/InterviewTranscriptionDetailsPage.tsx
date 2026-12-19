@@ -2,7 +2,6 @@ import {
 	InterviewTranscriptionsApi,
 	type InterviewTranscriptionResponseDto,
 	type InterviewTranscriptionStatus,
-	type UpdateInterviewTranscriptionDto,
 } from "@/api/interviewTranscriptionsApi";
 import { interviewTranscriptionsReportApi, type LLMReportHint } from "@/api/interviewTranscriptionsReportApi";
 import { VideosApi } from "@/api/videosApi";
@@ -19,18 +18,18 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { VideoPlayer, type VideoPlayerHandle } from "@/components/video/VideoPlayer";
 import { QUOTES, estimateDisplayDurationMs } from "./lib";
 import { useInterviewTranscriptionLimitReached } from "@/hooks/useInterviewTranscriptionLimitReached";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowLeft, ArrowUpToLine, CircleHelp, Clipboard, Loader2, Pencil, Pin, PinOff, Play, Save, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUpToLine, CircleHelp, Clipboard, Loader2, Pencil, Pin, PinOff, Play } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { isAxiosError } from "axios";
+import { CueEditDialog, type CueChange } from "./components/CueEditDialog";
 import { QuotesPanel } from "./components/AfterUpload/QuotesPanel";
 import { formatDateTime } from "../utils";
 
@@ -624,19 +623,32 @@ export default function InterviewTranscriptionDetailsPage() {
 		resetRetrySession();
 	}, [navigate, resetRetrySession, retryCompletedId, transcriptionId]);
 
-	const [fullText, setFullText] = useState<string | null>(null);
-	const [textError, setTextError] = useState<string | null>(null);
-	const [textLoading, setTextLoading] = useState(false);
-	const [textRevision, setTextRevision] = useState(0);
-	const [lineDraft, setLineDraft] = useState<{ transcriptionId: string; lineId: number; text: string } | null>(null);
-	const showTranscriptViewSwitch = Boolean(fullText || transcriptionReport);
-
-	const updateTranscriptionMutation = useMutation({
-		mutationFn: ({ id, payload }: { id: string; payload: UpdateInterviewTranscriptionDto }) =>
-			InterviewTranscriptionsApi.update(id, payload),
-		onSuccess: data => {
-			setLineDraft(prev => (prev?.transcriptionId === data.id ? null : prev));
-			setTextRevision(prev => prev + 1);
+	const [selectedCue, setSelectedCue] = useState<{ transcriptionId: string; lineId: number } | null>(null);
+	const cueTriggerRef = useRef<HTMLButtonElement | null>(null);
+	const hasTranscriptUrl = transcription?.status === "done" && Boolean(transcription.transcription_url);
+	const textQuery = useQuery({
+		queryKey: ["interview-transcription-text", transcriptionId, transcription?.s3_transcription_key],
+		enabled: hasTranscriptUrl && !isRetrySessionActive,
+		queryFn: async ({ signal }) => {
+			const current = queryClient.getQueryData<InterviewTranscriptionResponseDto>([
+				"interview-transcriptions",
+				transcriptionId,
+			]);
+			if (!current?.transcription_url) throw new Error("Ссылка на транскрибацию недоступна");
+			const response = await fetch(current.transcription_url, { cache: "no-store", signal });
+			if (!response.ok) throw new Error("Не удалось загрузить файл расшифровки");
+			return response.text();
+		},
+		retry: false,
+	});
+	const fullText = hasTranscriptUrl ? textQuery.data : undefined;
+	const showTranscriptViewSwitch = fullText !== undefined || Boolean(transcriptionReport);
+	const cueChangeMutation = useMutation({
+		mutationFn: ({ id, lineId, change }: { id: string; lineId: number; change: CueChange }) =>
+			change.mode === "delete"
+				? InterviewTranscriptionsApi.deleteCue(id, lineId)
+				: InterviewTranscriptionsApi.update(id, { line_id: lineId, content: change.content }),
+		onSuccess: async (data, { change }) => {
 			queryClient.setQueryData(["interview-transcriptions", data.id], data);
 			queryClient.setQueriesData<InterviewTranscriptionResponseDto[]>(
 				{ queryKey: ["interview-transcriptions"] },
@@ -645,13 +657,25 @@ export default function InterviewTranscriptionDetailsPage() {
 					return prev.map(item => (item.id === data.id ? data : item));
 				},
 			);
-			toast.success("Транскрибация сохранена");
+			const message = change.mode === "delete" ? "Реплика удалена" : "Реплика сохранена";
+			try {
+				await queryClient.invalidateQueries(
+					{ queryKey: ["interview-transcription-text", data.id] },
+					{ throwOnError: true },
+				);
+				toast.success(message);
+			} catch {
+				toast.warning(message, { description: "Не удалось обновить текст на странице." });
+			}
 		},
-		onError: error => {
-			const message = isAxiosError<{ description?: string }>(error) ? error.response?.data?.description : undefined;
-			toast.error("Не удалось сохранить транскрибацию", {
-				description: message ?? "Попробуйте ещё раз.",
+		onError: async (error, { id, change }) => {
+			const response = isAxiosError<{ description?: string }>(error) ? error.response : undefined;
+			toast.error(change.mode === "delete" ? "Не удалось удалить реплику" : "Не удалось сохранить реплику", {
+				description: response?.data?.description ?? "Попробуйте ещё раз.",
 			});
+			if (response?.status === 409) {
+				await queryClient.invalidateQueries({ queryKey: ["interview-transcription-text", id] });
+			}
 		},
 	});
 
@@ -664,19 +688,18 @@ export default function InterviewTranscriptionDetailsPage() {
 	const canEditTranscription =
 		canEditTranscriptionForUser(transcription) &&
 		transcription?.status === "done" &&
-		!isRetrySessionActive &&
+		!isRestartActionPending &&
 		transcriptLines.length > 0;
+	const cueChangesLocked = cueChangeMutation.isPending || textQuery.isError;
+	const selectedCueIndex = canEditTranscription && selectedCue?.transcriptionId === transcriptionId
+		? transcriptLines.findIndex(line => line.id === selectedCue.lineId)
+		: -1;
+	const activeCue = transcriptLines[selectedCueIndex];
 
-	const activeLineDraft = canEditTranscription && lineDraft?.transcriptionId === transcriptionId ? lineDraft : null;
-
-	const handleSaveLine = () => {
-		if (!activeLineDraft || updateTranscriptionMutation.isPending) return;
-		const content = activeLineDraft.text.trim();
-		if (!content || /\n[^\S\r\n]*\n/.test(content)) {
-			toast.error("Текст реплики не может быть пустым или содержать пустые строки");
-			return;
-		}
-		updateTranscriptionMutation.mutate({ id: transcriptionId, payload: { line_id: activeLineDraft.lineId, content } });
+	const applyCueChange = (change: CueChange) => {
+		if (!activeCue || cueChangesLocked) return;
+		setSelectedCue(null);
+		cueChangeMutation.mutate({ id: transcriptionId, lineId: activeCue.id, change });
 	};
 
 	/** In-memory map from line id → TranscriptLine (for future report mapping) */
@@ -719,46 +742,6 @@ export default function InterviewTranscriptionDetailsPage() {
 		}
 		return ids;
 	}, [transcriptLines, reportHintsByLineId]);
-
-	useEffect(() => {
-		if (!transcription || transcription.status !== "done" || !transcription.transcription_url) {
-			setFullText(null);
-			setTextError(null);
-			setTextLoading(false);
-			return;
-		}
-
-		let disposed = false;
-		setTextLoading(true);
-		setTextError(null);
-
-		fetch(transcription.transcription_url, { cache: "no-store" })
-			.then(res => {
-				if (!res.ok) {
-					throw new Error("Не удалось загрузить файл расшифровки");
-				}
-				return res.text();
-			})
-			.then(text => {
-				if (!disposed) {
-					setFullText(text);
-				}
-			})
-			.catch(err => {
-				if (!disposed) {
-					setTextError(err instanceof Error ? err.message : "Ошибка загрузки расшифровки");
-				}
-			})
-			.finally(() => {
-				if (!disposed) {
-					setTextLoading(false);
-				}
-			});
-
-		return () => {
-			disposed = true;
-		};
-	}, [transcription?.status, transcription?.transcription_url, textRevision]);
 
 	return (
 		<div className="mx-auto w-full max-w-4xl space-y-4 p-4">
@@ -864,7 +847,7 @@ export default function InterviewTranscriptionDetailsPage() {
 							</div>
 							<div className="flex flex-wrap items-center gap-2">
 								<TranscriptionStatusBadge status={transcription.status} />
-								<Button variant="outline" size="sm" disabled={controlsLocked} onClick={() => void handleRestartFullFlow()}>
+								<Button variant="outline" size="sm" disabled={controlsLocked || cueChangeMutation.isPending} onClick={() => void handleRestartFullFlow()}>
 									{isRestartActionPending && <Loader2 className="mr-2 size-4 animate-spin" />}
 									Перезапустить
 								</Button>
@@ -990,14 +973,24 @@ export default function InterviewTranscriptionDetailsPage() {
 							)}
 						</CardHeader>
 						<CardContent className="space-y-3">
-							{textLoading ? (
+							{textQuery.isError && (
+								<div role="status" className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm">
+									Не удалось обновить текст транскрибации.
+									<Button
+										type="button"
+										variant="outline"
+										size="sm"
+										disabled={textQuery.isFetching}
+										onClick={() => void transcriptionQuery.refetch().then(() => textQuery.refetch())}
+									>
+										Повторить
+									</Button>
+								</div>
+							)}
+							{textQuery.isLoading ? (
 								<div className="flex items-center gap-2 text-sm text-muted-foreground">
 									<Loader2 className="size-4 animate-spin" />
 									Загружаем текст…
-								</div>
-							) : textError ? (
-								<div className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive">
-									Не получилось загрузить текст. Попробуйте еще раз чуть позже.
 								</div>
 							) : transcription.status === "failed" ? (
 								<div className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive">
@@ -1007,7 +1000,7 @@ export default function InterviewTranscriptionDetailsPage() {
 								<div className="rounded-md border bg-muted/40 p-3 text-sm text-muted-foreground">
 									Расшифровку остановили. Если хотите продолжить, нажмите "Перезапустить".
 								</div>
-							) : fullText ? (
+							) : fullText !== undefined ? (
 								<>
 									{/* Pre-render both, toggle visibility */}
 									<div className={transcriptViewMode === "detailed" ? "" : "hidden"}>
@@ -1017,21 +1010,24 @@ export default function InterviewTranscriptionDetailsPage() {
 											onSeek={secs => videoPlayerRef.current?.seekTo(secs)}
 											candidateNameInTranscription={transcriptionReport?.candidate_name_in_transcription}
 											candidateName={transcriptionReport?.candidate_name}
-											onEditLine={canEditTranscription ? line => setLineDraft({ transcriptionId, lineId: line.id, text: line.text }) : undefined}
-											lineEditor={activeLineDraft && {
-												...activeLineDraft,
-												isSaving: updateTranscriptionMutation.isPending,
-												onChange: text => setLineDraft({ ...activeLineDraft, text }),
-												onCancel: () => setLineDraft(null),
-												onSave: handleSaveLine,
-											}}
+											isEmptyTranscript={!fullText.trim()}
+											cueChangesLocked={cueChangesLocked}
+											onEditLine={
+												canEditTranscription
+													? (line, trigger) => {
+															if (cueChangesLocked) return;
+															cueTriggerRef.current = trigger;
+															setSelectedCue({ transcriptionId, lineId: line.id });
+														}
+													: undefined
+											}
 										/>
 									</div>
 									<div className={transcriptViewMode === "summary" ? "" : "hidden"}>
 										<TranscriptSummary hints={transcriptionReport?.llm_report_parsed ?? null} />
 									</div>
 								</>
-							) : transcription.transcription_url ? (
+							) : textQuery.isError ? null : transcription.transcription_url ? (
 								<div className="text-sm text-muted-foreground">
 									Файл транскрибации готов, но не удалось отобразить текст.{" "}
 									<a
@@ -1052,6 +1048,27 @@ export default function InterviewTranscriptionDetailsPage() {
 
 						</CardContent>
 					</Card>)}
+
+					{activeCue && (
+						<CueEditDialog
+							key={`${transcriptionId}:${activeCue.id}`}
+							cueId={activeCue.id}
+							initialText={activeCue.text}
+							context={transcriptLines.slice(Math.max(0, selectedCueIndex - 1), selectedCueIndex + 2).map(line => ({
+								id: line.id,
+								time: formatTimecode(line.start),
+								speaker: resolveSpeakerLabel(
+									line.speaker,
+									transcriptionReport?.candidate_name_in_transcription,
+									transcriptionReport?.candidate_name,
+								),
+								text: line.text,
+							}))}
+							onApply={applyCueChange}
+							onClose={() => setSelectedCue(null)}
+							onRestoreFocus={() => cueTriggerRef.current?.focus({ preventScroll: true })}
+						/>
+					)}
 
 					{transcriptViewMode === 'detailed' && <ErrorNavigator
 						errorLineIds={errorLineIds}
@@ -1256,6 +1273,20 @@ function formatTimecode(secs: number): string {
 	return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/** Resolves the display label for a speaker token. */
+function resolveSpeakerLabel(
+	speaker: string,
+	candidateNameInTranscription?: string | null,
+	candidateName?: string | null,
+): string {
+	const speakerToken = speaker.trim().toUpperCase();
+	if (candidateNameInTranscription && speakerToken === candidateNameInTranscription.trim().toUpperCase()) {
+		return candidateName?.trim() || "Кандидат";
+	}
+	const idx = /^SPEAKER_(\d+)$/.exec(speakerToken)?.[1];
+	return idx === undefined ? "Говорящий" : `Интервьюер ${Number(idx)}`;
+}
+
 function TranscriptView({
 	lines,
 	hintsByLineId,
@@ -1263,7 +1294,8 @@ function TranscriptView({
 	candidateNameInTranscription,
 	candidateName,
 	onEditLine,
-	lineEditor,
+	cueChangesLocked,
+	isEmptyTranscript,
 }: {
 	lines: TranscriptLine[];
 	hintsByLineId?: Map<number, LLMReportHint[]>;
@@ -1273,33 +1305,22 @@ function TranscriptView({
 	candidateNameInTranscription?: string | null;
 	/** The human-readable name to display instead (e.g. "Иван Иванов"). Falls back to "Собеседуемый". */
 	candidateName?: string | null;
-	onEditLine?: (line: TranscriptLine) => void;
-	lineEditor?: {
-		lineId: number;
-		text: string;
-		isSaving: boolean;
-		onChange: (text: string) => void;
-		onCancel: () => void;
-		onSave: () => void;
-	} | null;
+	onEditLine?: (line: TranscriptLine, trigger: HTMLButtonElement) => void;
+	cueChangesLocked: boolean;
+	isEmptyTranscript: boolean;
 }) {
 	const [drawerLine, setDrawerLine] = useState<TranscriptLine | null>(null);
 
 	if (lines.length === 0) {
-		return <div className="text-sm text-muted-foreground">Не удалось разобрать текст расшифровки.</div>;
+		return (
+			<div className="text-sm text-muted-foreground">
+				{isEmptyTranscript ? "В транскрибации нет реплик." : "Не удалось разобрать текст расшифровки."}
+			</div>
+		);
 	}
 
-	/** Resolves the display label for a speaker token. */
-	function resolveSpeakerLabel(speaker: string): string {
-		if (
-			candidateNameInTranscription &&
-			speaker.trim().toUpperCase() === candidateNameInTranscription.trim().toUpperCase()
-		) {
-			return candidateName?.trim() || "Кандидат";
-		}
-		const idx = parseInt(speaker.trim().toUpperCase().replace("SPEAKER_", ""));
-		return `Интервьюер ${idx}`;
-	}
+	const displaySpeakerLabel = (speaker: string) =>
+		resolveSpeakerLabel(speaker, candidateNameInTranscription, candidateName);
 
 	function getLineCopyText(line: TranscriptLine): string {
 		return line.text;
@@ -1339,60 +1360,25 @@ function TranscriptView({
 						(h): h is Extract<LLMReportHint, { hintType: "error" }> => h.hintType === "error",
 					);
 					const hasHints = hints.length > 0;
-					const displaySpeaker = line.speaker ? resolveSpeakerLabel(line.speaker) : null;
+					const displaySpeaker = line.speaker ? displaySpeakerLabel(line.speaker) : null;
 					const colorKey = line.speaker;
-
-					if (lineEditor?.lineId === line.id) {
-						return (
-							<div
-								key={line.id}
-								data-line-id={line.id}
-								className={[
-									"w-full px-4 py-2.5",
-									hasError ? "bg-destructive/5" : "",
-								]
-									.filter(Boolean)
-									.join(" ")}
-							>
-								<div className="flex items-start gap-4">
-									<span className="shrink-0 w-10 pt-2 text-right text-[10px] font-mono text-muted-foreground">
-										{formatTimecode(line.start)}
-									</span>
-									<span className="shrink-0 w-4" />
-									<div className="flex flex-1 items-start gap-2 min-w-0">
-										<span
-											className={`shrink-0 w-28 pt-2 text-xs font-semibold uppercase tracking-wide truncate ${displaySpeaker ? speakerColor(colorKey) : ""}`}
-										>
-											{displaySpeaker ?? ""}
-										</span>
-										<div className="min-w-0 flex-1 space-y-2">
-											<Textarea
-												autoFocus
-												value={lineEditor.text}
-												onChange={e => lineEditor.onChange(e.target.value)}
-												disabled={lineEditor.isSaving}
-												className="min-h-9 text-sm leading-relaxed"
-												aria-label={`Текст реплики ${line.id}`}
-											/>
-											<div className="flex justify-end gap-2">
-												<Button type="button" variant="outline" size="sm" onClick={lineEditor.onCancel} disabled={lineEditor.isSaving}>
-													<X className="size-3.5" />
-													Отмена
-												</Button>
-												<Button type="button" size="sm" onClick={lineEditor.onSave} disabled={lineEditor.isSaving || !lineEditor.text.trim()}>
-													{lineEditor.isSaving ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-3.5" />}
-													Сохранить
-												</Button>
-											</div>
-										</div>
-									</div>
-								</div>
-							</div>
-						);
-					}
 
 					return (
 						<div key={line.id} data-line-id={line.id} className="flex items-center">
+							{onEditLine && (
+								<Button
+									type="button"
+									variant="ghost"
+									size="icon"
+									className="ml-2 size-8 shrink-0 text-muted-foreground aria-disabled:opacity-50"
+									aria-label={`Редактировать реплику ${line.id}`}
+									title="Редактировать реплику"
+									onClick={event => onEditLine(line, event.currentTarget)}
+									aria-disabled={cueChangesLocked}
+								>
+									<Pencil className="size-3.5" />
+								</Button>
+							)}
 							<button
 								type="button"
 								onClick={() => {
@@ -1460,20 +1446,6 @@ function TranscriptView({
 									</span>
 								</span>
 							</button>
-							{onEditLine && (
-								<Button
-									type="button"
-									variant="ghost"
-									size="icon"
-									className="mr-2 size-8 shrink-0 text-muted-foreground"
-									aria-label={`Редактировать реплику ${line.id}`}
-									title="Редактировать реплику"
-									onClick={() => onEditLine(line)}
-									disabled={Boolean(lineEditor)}
-								>
-									<Pencil className="size-3.5" />
-								</Button>
-							)}
 						</div>
 					);
 				})}
@@ -1489,7 +1461,7 @@ function TranscriptView({
 				<SheetContent side="right" className="w-full sm:max-w-md overflow-y-auto">
 					<SheetHeader className="mb-4">
 						<SheetTitle className="text-base flex items-center gap-2">
-							{drawerLine && resolveSpeakerLabel(drawerLine.speaker)}
+							{drawerLine && displaySpeakerLabel(drawerLine.speaker)}
 							{drawerLine && (
 								<button
 									type="button"
